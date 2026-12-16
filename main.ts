@@ -45,11 +45,23 @@
 //      Exits keep running to the last bar. On the earlier dev window this
 //      rule is inert.
 //
+//   6. Input validation. Bars and account figures are checked before they
+//      can reach the strategy math: a bar whose close is not a canonical
+//      u64 string, whose price scale is not a sane integer, whose decoded
+//      close is not finite and positive, or whose timestamp does not
+//      advance past that symbol's last accepted bar (a duplicate or a
+//      replay) is skipped, and a non-finite equity/cash or an unparsable
+//      minimum notional simply means no new buys that bar. On well-formed
+//      harness data none of this ever triggers, so the orders are exactly
+//      the strategy's; on malformed data the bot degrades to holding or
+//      exiting instead of throwing (BigInt('1.5') and BigInt(NaN) both
+//      throw) or poisoning its history with Infinity/NaN closes.
+//
 // Everything is a pure function of the bars received: no clock, no
 // environment, no randomness, ties broken by symbol name, so the harness's
 // two executions produce byte-identical order logs.
 
-import { runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
+import { runBars, type Bar, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
 // --- dip core parameters ---
 const DIP_LOOKBACK = 8; // bars over which the dip is measured
@@ -96,6 +108,25 @@ interface HeldNote {
 const closes = new Map<string, number[]>();
 /** Why and when each held symbol was bought (the harness reports qty/cost). */
 const notes = new Map<string, HeldNote>();
+/** Close time of the last accepted bar per symbol (duplicates/replays skip). */
+const lastBarT = new Map<string, number>();
+
+/** A canonical u64 decimal string, the wire form of every price/amount. */
+const U64_TEXT = /^(0|[1-9][0-9]{0,19})$/;
+
+/**
+ * The bar's close in USDC, or null when the bar is malformed: a close that
+ * is not a canonical u64 string (BigInt would throw on '1.5' or 'abc'), a
+ * price scale that is not an integer in a sane range, or a decoded close
+ * that is not finite and positive (a huge u64 over a tiny scale decodes to
+ * Infinity, which would poison every return and volatility after it).
+ */
+function validClose(bar: Bar, priceScale: number): number | null {
+  if (typeof bar.c !== 'string' || !U64_TEXT.test(bar.c)) return null;
+  if (!Number.isInteger(priceScale) || priceScale < 0 || priceScale > 30) return null;
+  const close = Number(BigInt(bar.c)) / 10 ** priceScale;
+  return Number.isFinite(close) && close > 0 ? close : null;
+}
 let filledTrades = 0;
 let equityPeak = 0;
 let isFinalWindow = false;
@@ -149,23 +180,35 @@ await runBars({
     // first_close_ms is the close of the first bar; the final window's first
     // bar closes one hour after the deadline, the dev window's far earlier.
     isFinalWindow = state.hello.first_close_ms >= FINAL_DEADLINE_MS;
-    equityPeak = Number(state.equity);
+    const startEquity = Number(state.equity);
+    equityPeak = Number.isFinite(startEquity) && startEquity > 0 ? startEquity : 0;
     for (const s of state.hello.symbols) history(s.symbol);
   },
 
   onBatch(state, batch) {
-    // Record this batch's bars and fills before deciding anything.
+    // Record this batch's bars and fills before deciding anything. A bar
+    // is accepted only for a known symbol, once per batch, with a close
+    // time strictly past that symbol's last accepted bar and a valid
+    // close (see validClose); anything else is skipped, never thrown on.
+    const seenThisBatch = new Set<string>();
     for (const bar of batch.bars) {
+      if (seenThisBatch.has(bar.symbol)) continue;
+      seenThisBatch.add(bar.symbol);
       const meta = state.symbols.get(bar.symbol);
       if (meta === undefined) continue;
-      const close = Number(BigInt(bar.c)) / 10 ** meta.price_scale;
-      if (close > 0) history(bar.symbol).push(close);
+      if (!Number.isSafeInteger(bar.t)) continue;
+      const prevT = lastBarT.get(bar.symbol);
+      if (prevT !== undefined && bar.t <= prevT) continue;
+      const close = validClose(bar, meta.price_scale);
+      if (close === null) continue;
+      lastBarT.set(bar.symbol, bar.t);
+      history(bar.symbol).push(close);
     }
     for (const fill of batch.fills) {
       if (fill.status === 'filled') filledTrades++;
     }
     const equity = Number(state.equity);
-    if (equity > equityPeak) equityPeak = equity;
+    if (Number.isFinite(equity) && equity > equityPeak) equityPeak = equity;
     // Forget notes for positions the harness no longer reports (sold or
     // flattened), so a later re-buy starts with a fresh note.
     for (const symbol of [...notes.keys()]) {
@@ -181,8 +224,17 @@ await runBars({
     // a buy in the same reply).
     for (const [symbol, position] of state.positions) {
       const note = notes.get(symbol) ?? { sleeve: 'dip' as Sleeve, entrySeq: seq };
-      const value = Number(state.value(symbol, position.qty));
       const cost = Number(position.cost);
+      // The shim keeps the latest bar as sent, so valuing a position can
+      // throw on a malformed close BigInt cannot parse; treat an unknown
+      // value as break-even and let the time stop decide instead.
+      let value = cost;
+      try {
+        const marked = Number(state.value(symbol, position.qty));
+        if (Number.isFinite(marked)) value = marked;
+      } catch {
+        value = cost;
+      }
       const pnl = cost > 0 ? value / cost - 1 : 0;
       const age = seq - note.entrySeq;
       let exit = false;
@@ -202,13 +254,30 @@ await runBars({
     if (orders.length > 0) return orders;
 
     // --- entries ---
+    // Exits above still ran; new buys need trustworthy account figures.
+    // A non-finite equity/cash would otherwise flow into Math.floor and
+    // BigInt(amount), which throws on NaN/Infinity.
+    const cash = Number(state.cash);
+    if (!Number.isFinite(equity) || equity <= 0 || !Number.isFinite(cash) || cash < 0) return [];
     const scale = sizeScale(state);
     if (scale === 0) return [];
     if (isFinalWindow && seq >= ENDGAME_FROM_BAR) return [];
-    const cash = Number(state.cash);
-    const minNotional = Number(BigInt(state.hello.fees.min_notional_quote_units));
+    // An unparsable minimum notional means the floor is unknown: no buys.
+    const minNotionalText = state.hello.fees.min_notional_quote_units;
+    const minNotional =
+      typeof minNotionalText === 'string' && U64_TEXT.test(minNotionalText)
+        ? Number(BigInt(minNotionalText))
+        : Number.POSITIVE_INFINITY;
     let spent = 0;
-    const room = () => Math.min(cash * 0.98 - spent, Number(state.weightRoom(currentSymbol)));
+    // weightRoom values the position at the latest close, which can throw
+    // on a malformed bar (see the exit loop); no room is the safe answer.
+    const room = () => {
+      try {
+        return Math.min(cash * 0.98 - spent, Number(state.weightRoom(currentSymbol)));
+      } catch {
+        return 0;
+      }
+    };
     let currentSymbol = '';
 
     const tryBuy = (symbol: string, fraction: number, sleeve: Sleeve): boolean => {
@@ -216,7 +285,7 @@ await runBars({
       if (state.positions.size + orders.length >= MAX_POSITIONS) return false;
       currentSymbol = symbol;
       const amount = Math.floor(Math.min(equity * fraction * scale, room()));
-      if (amount < Math.max(minNotional, 1)) return false;
+      if (!Number.isFinite(amount) || amount < Math.max(minNotional, 1)) return false;
       orders.push({
         side: 'buy',
         symbol,
